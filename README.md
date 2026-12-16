@@ -1,53 +1,90 @@
 # any-auth
 
-A Go authentication library built on one separation: **auth identifies, profiles authorize.**
+`any-auth` is a Go authentication library that separates an identity from the profiles an application owns. It provides the building blocks for signing users in — passwords, one-time codes, magic links, TOTP, API keys, OAuth, and sessions — while leaving profiles, roles, permissions, and HTTP handling to your application.
 
-`any-auth` handles credentials, identity lifecycle, and sessions. It deliberately knows nothing about customer, merchant, or admin account types, roles, permissions, or application data. Those belong to the profiles your application owns.
+## Requirements
 
-## What it does
+- Go 1.27 or later
+- A storage implementation (`store/memstore` is included for development and testing)
+- Any HTTP framework or the standard library's `net/http`
 
-- Creates and manages identities with a stable internal ID and a configured email or phone identifier.
-- Verifies credentials: passwords, TOTP, and API keys (API keys authenticate by key alone).
-- Verifies short-lived challenges: email magic links, email or SMS one-time codes, and password resets.
-- Supports OAuth as a separate federated login interface.
-- Issues opaque, server-side sessions and resolves them back to an identity.
-- Records how an identity authenticated so routes can require stronger proof.
-- Revokes one session or every session for an identity.
-- Works with an application-supplied storage implementation; an in-memory store and a conformance suite are included for tests and development.
-- Stays HTTP- and framework-agnostic: your application keeps its routing, cookies, and responses.
+## Usage
 
-## Why identity and profiles are separate
+Install the module:
 
-Authentication answers "who is this?" Authorization answers "what may they do?"
+```sh
+go get github.com/neghi14/any-auth
+```
 
-- The auth layer owns credentials, sessions, identifier verification, and assurance.
-- Your application owns profiles: customer, merchant, admin, staff, and so on.
-- A profile references an identity and never stores credentials.
-- One identity can hold more than one profile.
-- An authenticated identity with no matching profile gets no access.
+Configure the service with a store and the credential methods you want to use:
 
-This keeps authentication reusable while each domain defines its own rules.
+```go
+package main
 
-## Assurance, not roles
+import (
+	"context"
+	"log"
 
-Every session records the methods used to authenticate: password, TOTP, API key, magic link, OTP, or OAuth provider. Sensitive routes can require a combination, such as password plus TOTP. Roles and permissions stay with profiles.
+	"github.com/neghi14/any-auth"
+	"github.com/neghi14/any-auth/password"
+	"github.com/neghi14/any-auth/store/memstore"
+)
 
-## Security properties
+func main() {
+	ctx := context.Background()
 
-- Session tokens, link/reset tokens, and API keys are high-entropy; only their hashes are stored. OTP codes are short-lived hashes with attempt limits.
-- Passwords are hashed with Argon2id and validated against a configurable policy.
-- Magic links, reset tokens, and OTPs are single-use and time-limited.
-- TOTP secrets are encrypted at rest, and replayed codes are rejected.
-- Suspended identities lose access immediately.
-- Password resets revoke existing sessions.
-- Authentication failures do not reveal whether an email is registered.
-- Rate limiting is supplied by the application.
+	passwords, err := password.New()
+	if err != nil {
+		log.Fatal(err)
+	}
 
-## Scope
+	authn, err := auth.New(
+		memstore.New(),
+		auth.WithIdentifier(auth.Email),
+		auth.WithCredential(passwords),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-`any-auth` provides identities, credentials, challenges, sessions, assurance levels, and one in-memory store for tests and development. Production storage is implemented by the application.
+	identity, _, err := authn.RegisterIdentity(ctx, "user@example.com", auth.MethodPassword, "Correct-Horse-Battery-Staple-1")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-It does not provide profiles, roles, permissions, invite or approval workflows, concrete OAuth provider implementations, database adapters, HTTP handlers, cookie handling, CSRF protection, or a bundled rate limiter.
+	result, err := authn.AuthenticateCredential(ctx, auth.MethodPassword, "user@example.com", "Correct-Horse-Battery-Staple-1")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	token, _, err := authn.IssueSession(ctx, result.Identity, result.AMR, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	log.Printf("identity %s signed in with token %s", identity.ID, token)
+}
+```
+
+Use the issued token to resolve the current session on later requests:
+
+```go
+identity, session, err := authn.VerifySession(ctx, token)
+if err != nil {
+	log.Fatal(err)
+}
+
+log.Printf("session %s belongs to %s", session.ID, identity.Identifier)
+```
+
+### Examples
+
+Runnable examples are available for several HTTP setups:
+
+- [`examples/nethttp`](examples/nethttp) — full reference using only the standard library
+- [`examples/chi`](examples/chi) — `go-chi/chi`
+- [`examples/gin`](examples/gin) — Gin
+- [`examples/echo`](examples/echo) — Echo
 
 ## License
 
