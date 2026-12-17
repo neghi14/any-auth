@@ -119,7 +119,7 @@ func TestOAuthLinksExistingIdentity(t *testing.T) {
 		external: auth.OAuthIdentity{Provider: "fake", Subject: "subject-2", Kind: auth.Email, Identifier: "user@example.com", Verified: true},
 	}
 	key := []byte("0123456789abcdef0123456789abcdef")
-	authn, _ := newAuth(t, &now,
+	authn, store := newAuth(t, &now,
 		auth.WithOAuth(provider),
 		auth.WithOAuthStateKey(key),
 	)
@@ -132,11 +132,18 @@ func TestOAuthLinksExistingIdentity(t *testing.T) {
 		t.Fatalf("StartOAuth: %v", err)
 	}
 	result, err := authn.CompleteOAuth(ctx, "fake", state, "code", "https://app.example/callback")
-	if err != nil {
-		t.Fatalf("CompleteOAuth: %v", err)
+	if !errors.Is(err, auth.ErrAccountLinkingRequired) {
+		t.Fatalf("expected explicit linking required, got %v", err)
 	}
-	if result.Identity.ID != existing.ID || !result.Identity.Verified {
-		t.Fatalf("expected existing identity to be linked and verified: %+v", result.Identity)
+	if result.Identity.ID != "" {
+		t.Fatalf("matching local identity must not log in: %+v", result.Identity)
+	}
+	if _, err := store.GetCredentialBySecret(ctx, "oauth:fake", "subject-2"); !errors.Is(err, auth.ErrNotFound) {
+		t.Fatalf("no oauth credential should be created, got %v", err)
+	}
+	unchanged, err := authn.GetIdentityByID(ctx, existing.ID)
+	if err != nil || unchanged.Verified || unchanged.Identifier != existing.Identifier {
+		t.Fatalf("local identity was altered: %+v %v", unchanged, err)
 	}
 }
 

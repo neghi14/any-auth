@@ -11,6 +11,8 @@ import (
 	"github.com/neghi14/any-auth"
 )
 
+var _ auth.VerificationPolicyProvider = (*Verification)(nil)
+
 type Notify func(ctx context.Context, target auth.Target, challenge auth.ChallengeKey, token string) error
 
 type Option func(*Verification) error
@@ -73,6 +75,11 @@ func (v *Verification) Method() auth.Method {
 
 func (v *Verification) Purposes() []auth.Purpose {
 	return []auth.Purpose{auth.PurposeLogin, auth.PurposeVerifyIdentifier, auth.PurposeResetPassword}
+}
+
+// VerificationPolicy reports the issuance and attempt policy to the core.
+func (v *Verification) VerificationPolicy() auth.VerificationPolicy {
+	return auth.VerificationPolicy{Supersede: true}
 }
 
 func (v *Verification) Start(_ context.Context, target auth.Target, _ auth.Purpose) (auth.VerificationRecord, auth.Delivery, error) {

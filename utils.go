@@ -24,6 +24,11 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// HashRefreshToken domain-separates refresh tokens from session bearer tokens.
+func HashRefreshToken(token string) string {
+	return HashToken("refresh:" + token)
+}
+
 func newID(prefix string) (string, error) {
 	id, err := gonanoid.New()
 	if err != nil {

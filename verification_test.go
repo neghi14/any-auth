@@ -259,6 +259,7 @@ func TestOTPVerificationAndPhone(t *testing.T) {
 			return nil
 		}),
 		otp.WithClock(func() time.Time { return now }),
+		otp.WithHashKey("test-key", []byte("0123456789abcdef0123456789abcdef")),
 	)
 	if err != nil {
 		t.Fatalf("otp.New: %v", err)

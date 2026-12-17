@@ -22,10 +22,11 @@ func WithPolicy(policy Policy) Option {
 
 type Credential struct {
 	policy Policy
+	params Params
 }
 
 func New(opts ...Option) (*Credential, error) {
-	c := &Credential{policy: DefaultPolicy()}
+	c := &Credential{policy: DefaultPolicy(), params: DefaultParams()}
 	for _, opt := range opts {
 		if opt == nil {
 			continue
@@ -51,7 +52,7 @@ func (c *Credential) Enroll(_ context.Context, _ auth.Identity, input string) (a
 	if err := c.policy.Validate(input); err != nil {
 		return auth.CredentialRecord{}, auth.Setup{}, err
 	}
-	hash, err := argon2id.CreateHash(input, argon2id.DefaultParams)
+	hash, err := argon2id.CreateHash(input, c.params.argon2idParams())
 	if err != nil {
 		return auth.CredentialRecord{}, auth.Setup{}, fmt.Errorf("password: hash: %w", err)
 	}
@@ -74,9 +75,30 @@ func (c *Credential) Verify(_ context.Context, _ auth.Identity, record auth.Cred
 	if !record.Confirmed || record.Secret == "" {
 		return record, false, nil
 	}
-	match, err := argon2id.ComparePasswordAndHash(proof, record.Secret)
+	// CheckHash keeps the constant-time comparison and also returns the
+	// parameters parsed from the stored $argon2id$v=19$m=...$salt$hash string.
+	match, stored, err := argon2id.CheckHash(proof, record.Secret)
 	if err != nil {
 		return record, false, fmt.Errorf("password: compare: %w", err)
+	}
+	if !match {
+		return record, false, nil
+	}
+	storedParams := Params{
+		Memory:      stored.Memory,
+		Iterations:  stored.Iterations,
+		Parallelism: stored.Parallelism,
+		SaltLength:  stored.SaltLength,
+		KeyLength:   stored.KeyLength,
+	}
+	// Refresh only on a successful match, only when parameters differ, and
+	// only when the configured values are not weaker than the stored ones.
+	if c.params.differs(storedParams) && c.params.strongerOrEqual(storedParams) {
+		hash, err := argon2id.CreateHash(proof, c.params.argon2idParams())
+		if err != nil {
+			return record, true, fmt.Errorf("password: rehash: %w", err)
+		}
+		record.Secret = hash
 	}
 	return record, match, nil
 }

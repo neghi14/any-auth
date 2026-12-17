@@ -54,6 +54,23 @@ func (v VerificationRecord) Used() bool {
 	return v.UsedAt != nil
 }
 
+// VerificationPolicy controls how the core issues and limits a verification.
+// Zero values mean the Auth defaults are used; Supersede defaults to true when
+// provided by a provider only if it explicitly sets it.
+type VerificationPolicy struct {
+	MaxAttempts  int
+	Cooldown     time.Duration
+	MaxPerWindow int
+	Window       time.Duration
+	Supersede    bool
+}
+
+// VerificationPolicyProvider lets a verification strategy supply its own
+// issuance and attempt policy. It is optional.
+type VerificationPolicyProvider interface {
+	VerificationPolicy() VerificationPolicy
+}
+
 // Verification is a short-lived challenge producer and verifier: OTP or magic
 // link. Implementations do not own storage; the auth core persists and
 // consumes VerificationRecord values.

@@ -122,3 +122,78 @@ func WithClock(now func() time.Time) Option {
 		return nil
 	}
 }
+
+// WithAudienceRequired binds sessions to an application-defined audience and
+// requires that audience on every audience-aware session API.
+func WithAudienceRequired() Option {
+	return func(a *Auth) error {
+		a.audienceRequired = true
+		return nil
+	}
+}
+
+// WithIdleTimeout slides the idle expiry of active sessions after validation.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(a *Auth) error {
+		if d <= 0 {
+			return errors.New("auth: idle timeout must be positive")
+		}
+		a.idleTimeout = d
+		return nil
+	}
+}
+
+// WithSessionRenewal enables extending a session's access expiry up to a hard
+// absolute lifetime measured from issuance.
+func WithSessionRenewal(ttl, maxLifetime time.Duration) Option {
+	return func(a *Auth) error {
+		if ttl <= 0 || maxLifetime <= 0 || maxLifetime < ttl {
+			return errors.New("auth: invalid session renewal lifetimes")
+		}
+		a.sessionRenewalTTL = ttl
+		a.sessionRenewalMaxLifetime = maxLifetime
+		return nil
+	}
+}
+
+// WithRefreshTokens enables refresh-token rotation sessions.
+func WithRefreshTokens(policy RefreshPolicy) Option {
+	return func(a *Auth) error {
+		if policy.TokenTTL <= 0 || policy.MaxLifetime <= 0 || policy.MaxLifetime < policy.TokenTTL {
+			return errors.New("auth: invalid refresh policy")
+		}
+		a.refreshPolicy = &policy
+		return nil
+	}
+}
+
+// WithPolicyLimiter installs a limiter that receives a per-operation budget.
+func WithPolicyLimiter(limiter PolicyLimiter) Option {
+	return func(a *Auth) error {
+		a.policyLimiter = limiter
+		return nil
+	}
+}
+
+// WithRateLimit configures the budget applied to one operation by a policy
+// limiter. Operations without a budget are not enforced by that limiter.
+func WithRateLimit(op Operation, limit Limit) Option {
+	return func(a *Auth) error {
+		if limit.Requests <= 0 || limit.Window <= 0 {
+			return errors.New("auth: rate limit must be positive")
+		}
+		if a.rateLimits == nil {
+			a.rateLimits = make(map[Operation]Limit)
+		}
+		a.rateLimits[op] = limit
+		return nil
+	}
+}
+
+// WithOAuthLinkingPolicy controls federated signup and explicit linking.
+func WithOAuthLinkingPolicy(policy OAuthLinkingPolicy) Option {
+	return func(a *Auth) error {
+		a.oauthPolicy = policy
+		return nil
+	}
+}

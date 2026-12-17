@@ -98,11 +98,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	codes, err := otp.New(otp.WithNotify(func(_ context.Context, target auth.Target, challenge auth.ChallengeKey, code string) error {
-		seedCode = code
-		log.Printf("OTP %s: %s (challenge=%s)", target.Identifier, code, challenge)
-		return nil
-	}))
+	codes, err := otp.New(
+		otp.WithHashKey("demo", []byte("0123456789abcdef0123456789abcdef")),
+		otp.WithNotify(func(_ context.Context, target auth.Target, challenge auth.ChallengeKey, code string) error {
+			seedCode = code
+			log.Printf("OTP %s: %s (challenge=%s)", target.Identifier, code, challenge)
+			return nil
+		}),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -159,7 +162,11 @@ func main() {
 }
 
 // demoOAuth is a local fake provider. A real provider replaces AuthorizeURL
-// and Exchange; the auth core still owns state and account linking.
+// and Exchange; the auth core owns state and account linking. Its identifier is
+// deliberately different from the seeded admin, so the callback creates a new
+// identity by signup. An existing email is never auto-linked: an already
+// registered user signs in first and uses StartOAuthLink/CompleteOAuthLink to
+// attach the provider explicitly.
 type demoOAuth struct {
 	external auth.OAuthIdentity
 }
@@ -599,6 +606,8 @@ func writeAuthError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "identity suspended")
 	case errors.Is(err, auth.ErrOAuthState):
 		writeError(w, http.StatusBadRequest, "invalid oauth state")
+	case errors.Is(err, auth.ErrAccountLinkingRequired):
+		writeError(w, http.StatusConflict, "sign in and link this provider explicitly")
 	case errors.Is(err, auth.ErrIdentifierTaken):
 		writeError(w, http.StatusConflict, "identifier already registered")
 	case errors.Is(err, auth.ErrNotFound):

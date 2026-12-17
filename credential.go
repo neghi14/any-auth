@@ -14,6 +14,14 @@ type CredentialRecord struct {
 	Metadata   map[string]string
 	Confirmed  bool
 	CreatedAt  time.Time
+	Version    uint64
+}
+
+// ReplayProtectedCredential is implemented by credentials whose successful
+// verification must atomically consume mutable replay state. The core requires
+// an AtomicCredentialStore before such a credential can verify or confirm.
+type ReplayProtectedCredential interface {
+	ReplayProtected()
 }
 
 // Setup is returned when a credential needs to be shown to the user, such as a

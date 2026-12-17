@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 )
@@ -18,17 +19,25 @@ type Result struct {
 // orchestration; credentials, verifications, and OAuth providers are pure
 // strategies.
 type Auth struct {
-	store                   Store
-	kind                    Kind
-	phoneRegion             string
-	credentials             map[Method]Credential
-	verifications           map[Method]Verification
-	oauth                   map[string]OAuth
-	sessionTTL              time.Duration
-	maxVerificationAttempts int
-	limiter                 Limiter
-	oauthStateKey           []byte
-	now                     func() time.Time
+	store                     Store
+	kind                      Kind
+	phoneRegion               string
+	credentials               map[Method]Credential
+	verifications             map[Method]Verification
+	oauth                     map[string]OAuth
+	sessionTTL                time.Duration
+	maxVerificationAttempts   int
+	limiter                   Limiter
+	policyLimiter             PolicyLimiter
+	rateLimits                map[Operation]Limit
+	oauthStateKey             []byte
+	oauthPolicy               OAuthLinkingPolicy
+	audienceRequired          bool
+	idleTimeout               time.Duration
+	sessionRenewalTTL         time.Duration
+	sessionRenewalMaxLifetime time.Duration
+	refreshPolicy             *RefreshPolicy
+	now                       func() time.Time
 }
 
 func New(store Store, opts ...Option) (*Auth, error) {
@@ -42,6 +51,8 @@ func New(store Store, opts ...Option) (*Auth, error) {
 		oauth:                   make(map[string]OAuth),
 		sessionTTL:              24 * time.Hour,
 		maxVerificationAttempts: 5,
+		oauthPolicy:             DefaultOAuthLinkingPolicy(),
+		rateLimits:              make(map[Operation]Limit),
 		now:                     time.Now,
 	}
 	for _, opt := range opts {
@@ -55,8 +66,39 @@ func New(store Store, opts ...Option) (*Auth, error) {
 	if !a.kind.Valid() {
 		return nil, fmt.Errorf("%w: identifier kind is required", ErrInvalidKind)
 	}
-	if len(a.oauth) > 0 && len(a.oauthStateKey) == 0 {
-		return nil, errors.New("auth: oauth state key is required when oauth providers are configured")
+	if len(a.verifications) > 0 {
+		if _, ok := a.store.(VerificationManager); !ok {
+			return nil, fmt.Errorf("%w: verification requires a VerificationManager store", ErrUnsupportedCapability)
+		}
+		if _, ok := a.store.(Transactor); !ok {
+			return nil, fmt.Errorf("%w: verification completion requires a Transactor store", ErrUnsupportedCapability)
+		}
+	}
+	if len(a.oauth) > 0 {
+		if len(a.oauthStateKey) == 0 {
+			return nil, errors.New("auth: oauth state key is required when oauth providers are configured")
+		}
+		if _, ok := a.store.(OAuthStateStore); !ok {
+			return nil, fmt.Errorf("%w: oauth providers require an OAuthStateStore", ErrUnsupportedCapability)
+		}
+	}
+	if a.audienceRequired || a.idleTimeout > 0 || a.sessionRenewalTTL > 0 {
+		if _, ok := a.store.(ManagedSessionStore); !ok {
+			return nil, fmt.Errorf("%w: audience enforcement, idle timeout and renewal require a ManagedSessionStore", ErrUnsupportedCapability)
+		}
+	}
+	if a.refreshPolicy != nil {
+		if _, ok := a.store.(RefreshSessionStore); !ok {
+			return nil, fmt.Errorf("%w: refresh tokens require a RefreshSessionStore", ErrUnsupportedCapability)
+		}
+	}
+	for _, credential := range a.credentials {
+		if _, replay := credential.(ReplayProtectedCredential); replay {
+			if _, ok := a.store.(AtomicCredentialStore); !ok {
+				return nil, fmt.Errorf("%w: replay-protected credentials require an AtomicCredentialStore", ErrUnsupportedCapability)
+			}
+			break
+		}
 	}
 	return a, nil
 }
@@ -75,12 +117,8 @@ func (a *Auth) CreateIdentity(ctx context.Context, identifier string) (Identity,
 	return a.createIdentity(ctx, normalized, false)
 }
 
-func (a *Auth) createIdentity(ctx context.Context, normalized string, verified bool) (Identity, error) {
-	id, err := newID("id_")
-	if err != nil {
-		return Identity{}, fmt.Errorf("auth: generate identity id: %w", err)
-	}
-	identity := Identity{
+func (a *Auth) identityWithID(id, normalized string, verified bool) Identity {
+	return Identity{
 		ID:         id,
 		Kind:       a.kind,
 		Identifier: normalized,
@@ -88,10 +126,40 @@ func (a *Auth) createIdentity(ctx context.Context, normalized string, verified b
 		Status:     StatusActive,
 		CreatedAt:  a.now().UTC(),
 	}
-	if err := a.store.CreateIdentity(ctx, identity); err != nil {
+}
+
+func (a *Auth) createIdentity(ctx context.Context, normalized string, verified bool) (Identity, error) {
+	id, err := newID("id_")
+	if err != nil {
+		return Identity{}, fmt.Errorf("auth: generate identity id: %w", err)
+	}
+	identity := a.identityWithID(id, normalized, verified)
+	if err := a.createIdentityIn(ctx, a.store, identity); err != nil {
 		return Identity{}, err
 	}
 	return identity, nil
+}
+
+// createIdentityIn writes through the supplied store so OAuth and registration
+// can pass a transaction-bound handle.
+func (a *Auth) createIdentityIn(ctx context.Context, store IdentityStore, identity Identity) error {
+	return store.CreateIdentity(ctx, identity)
+}
+
+// createCredentialIn fills credential defaults and writes through the supplied
+// store so OAuth and registration can pass a transaction-bound handle.
+func (a *Auth) createCredentialIn(ctx context.Context, store CredentialStore, record CredentialRecord) error {
+	if record.ID == "" {
+		id, err := newID("cred_")
+		if err != nil {
+			return fmt.Errorf("auth: generate credential id: %w", err)
+		}
+		record.ID = id
+	}
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = a.now().UTC()
+	}
+	return store.SaveCredential(ctx, record)
 }
 
 func (a *Auth) GetIdentityByID(ctx context.Context, id string) (Identity, error) {
@@ -115,33 +183,30 @@ func (a *Auth) SetIdentityStatus(ctx context.Context, id string, status Status) 
 	return a.store.SetIdentityStatus(ctx, id, status)
 }
 
-func (a *Auth) getOrCreateVerified(ctx context.Context, identifier string) (Identity, error) {
-	identity, err := a.store.GetIdentityByIdentifier(ctx, a.kind, identifier)
+func (a *Auth) getOrCreateVerified(ctx context.Context, store Store, identifier string) (Identity, error) {
+	identity, err := store.GetIdentityByIdentifier(ctx, a.kind, identifier)
 	if err == nil {
-		return a.markVerified(ctx, identity)
+		return a.markVerified(ctx, store, identity)
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return Identity{}, err
 	}
-	created, err := a.createIdentity(ctx, identifier, true)
-	if errors.Is(err, ErrIdentifierTaken) {
-		existing, getErr := a.store.GetIdentityByIdentifier(ctx, a.kind, identifier)
-		if getErr != nil {
-			return Identity{}, getErr
-		}
-		return a.markVerified(ctx, existing)
-	}
+	id, err := newID("id_")
 	if err != nil {
+		return Identity{}, fmt.Errorf("auth: generate identity id: %w", err)
+	}
+	created := a.identityWithID(id, identifier, true)
+	if err := store.CreateIdentity(ctx, created); err != nil {
 		return Identity{}, err
 	}
 	return created, nil
 }
 
-func (a *Auth) markVerified(ctx context.Context, identity Identity) (Identity, error) {
+func (a *Auth) markVerified(ctx context.Context, store Store, identity Identity) (Identity, error) {
 	if identity.Verified {
 		return identity, nil
 	}
-	if err := a.store.SetIdentityVerified(ctx, identity.ID, true); err != nil {
+	if err := store.SetIdentityVerified(ctx, identity.ID, true); err != nil {
 		return Identity{}, err
 	}
 	identity.Verified = true
@@ -154,7 +219,7 @@ func (a *Auth) AuthenticateCredential(ctx context.Context, method Method, identi
 	if err != nil {
 		return Result{}, err
 	}
-	if err := Allow(ctx, a.limiter, "credential:"+string(method)+":"+normalized); err != nil {
+	if err := a.allow(ctx, credentialOperation(method), normalized); err != nil {
 		return Result{}, err
 	}
 	credential, ok := a.credentials[method]
@@ -167,9 +232,6 @@ func (a *Auth) AuthenticateCredential(ctx context.Context, method Method, identi
 	}
 	if err != nil {
 		return Result{}, err
-	}
-	if !identity.Active() {
-		return Result{}, ErrIdentitySuspended
 	}
 	record, err := a.store.GetCredential(ctx, identity.ID, method)
 	if errors.Is(err, ErrNotFound) {
@@ -203,7 +265,7 @@ func (a *Auth) AuthenticateCredentialBySecret(ctx context.Context, method Method
 	if err != nil {
 		return Result{}, err
 	}
-	if err := Allow(ctx, a.limiter, "credential:secret:"+string(method)+":"+stored); err != nil {
+	if err := a.allow(ctx, credentialOperation(method), stored); err != nil {
 		return Result{}, err
 	}
 	record, err := a.store.GetCredentialBySecret(ctx, method, stored)
@@ -220,9 +282,6 @@ func (a *Auth) AuthenticateCredentialBySecret(ctx context.Context, method Method
 	if err != nil {
 		return Result{}, err
 	}
-	if !identity.Active() {
-		return Result{}, ErrIdentitySuspended
-	}
 	if err := a.verifyCredential(ctx, credential, identity, record, secret); err != nil {
 		return Result{}, err
 	}
@@ -232,23 +291,74 @@ func (a *Auth) AuthenticateCredentialBySecret(ctx context.Context, method Method
 	}, nil
 }
 
+// cloneCredentialState snapshots a record before a strategy may mutate it in
+// place; credentials update Metadata maps directly.
+func cloneCredentialState(record CredentialRecord) CredentialRecord {
+	if record.Metadata != nil {
+		metadata := make(map[string]string, len(record.Metadata))
+		for key, value := range record.Metadata {
+			metadata[key] = value
+		}
+		record.Metadata = metadata
+	}
+	return record
+}
+
+// credentialStateEqual compares the persisted fields of a record, ignoring the
+// optimistic-concurrency version.
+func credentialStateEqual(left, right CredentialRecord) bool {
+	left.Version, right.Version = 0, 0
+	return reflect.DeepEqual(left, right)
+}
+
+func (a *Auth) persistCredential(ctx context.Context, credential Credential, updated, original CredentialRecord, originalVersion uint64, conflictErr error) error {
+	if credentialStateEqual(updated, original) {
+		return nil
+	}
+	_, replayProtected := credential.(ReplayProtectedCredential)
+	if atomicStore, ok := a.store.(AtomicCredentialStore); ok {
+		_, err := atomicStore.CompareAndSwapCredential(ctx, updated, originalVersion)
+		if errors.Is(err, ErrConflict) {
+			return conflictErr
+		}
+		return err
+	}
+	if replayProtected {
+		return ErrUnsupportedCapability
+	}
+	return a.store.SaveCredential(ctx, updated)
+}
+
 func (a *Auth) verifyCredential(ctx context.Context, credential Credential, identity Identity, record CredentialRecord, proof string) error {
-	record, matched, err := credential.Verify(ctx, identity, record, proof)
+	if !record.Confirmed {
+		return ErrInvalidCredentials
+	}
+	original := cloneCredentialState(record)
+	originalVersion := record.Version
+	updated, matched, err := credential.Verify(ctx, identity, record, proof)
 	if err != nil {
 		return err
 	}
 	if !matched {
 		return ErrInvalidCredentials
 	}
-	return a.store.SaveCredential(ctx, record)
+	if err := a.persistCredential(ctx, credential, updated, original, originalVersion, ErrInvalidCredentials); err != nil {
+		return err
+	}
+	if !identity.Active() {
+		return ErrIdentitySuspended
+	}
+	return nil
 }
 
-// RegisterIdentity creates an identity with its first credential. The
-// credential is enrolled before the identity is created, so a rejected password
-// or invalid credential cannot leave an orphan identity behind.
+// RegisterIdentity creates an identity with its first credential in one
+// transaction, so a rejected proof or a conflicting write leaves no orphan.
 func (a *Auth) RegisterIdentity(ctx context.Context, identifier string, method Method, input string) (Identity, Setup, error) {
 	normalized, err := a.normalize(identifier)
 	if err != nil {
+		return Identity{}, Setup{}, err
+	}
+	if err := a.allow(ctx, OperationRegistration, normalized); err != nil {
 		return Identity{}, Setup{}, err
 	}
 	credential, ok := a.credentials[method]
@@ -260,29 +370,31 @@ func (a *Auth) RegisterIdentity(ctx context.Context, identifier string, method M
 	} else if !errors.Is(err, ErrNotFound) {
 		return Identity{}, Setup{}, err
 	}
-	provisional := Identity{Kind: a.kind, Identifier: normalized}
+	id, err := newID("id_")
+	if err != nil {
+		return Identity{}, Setup{}, fmt.Errorf("auth: generate identity id: %w", err)
+	}
+	provisional := a.identityWithID(id, normalized, false)
 	record, setup, err := credential.Enroll(ctx, provisional, input)
 	if err != nil {
 		return Identity{}, Setup{}, err
 	}
-	identity, err := a.createIdentity(ctx, normalized, false)
-	if err != nil {
-		return Identity{}, Setup{}, err
-	}
-	id, err := newID("cred_")
-	if err != nil {
-		return Identity{}, Setup{}, fmt.Errorf("auth: generate credential id: %w", err)
-	}
-	record.ID = id
-	record.IdentityID = identity.ID
+	record.IdentityID = id
 	record.Method = method
-	if record.CreatedAt.IsZero() {
-		record.CreatedAt = a.now().UTC()
+	tx, ok := a.store.(Transactor)
+	if !ok {
+		return Identity{}, Setup{}, ErrUnsupportedCapability
 	}
-	if err := a.store.SaveCredential(ctx, record); err != nil {
+	err = tx.WithTx(ctx, func(store Store) error {
+		if err := a.createIdentityIn(ctx, store, provisional); err != nil {
+			return err
+		}
+		return a.createCredentialIn(ctx, store, record)
+	})
+	if err != nil {
 		return Identity{}, Setup{}, err
 	}
-	return identity, setup, nil
+	return provisional, setup, nil
 }
 
 // EnrollCredential provisions or replaces a credential for an existing identity.
@@ -305,19 +417,10 @@ func (a *Auth) EnrollCredential(ctx context.Context, identityID string, method M
 	}
 	if existing.ID != "" {
 		record.ID = existing.ID
-	} else {
-		id, idErr := newID("cred_")
-		if idErr != nil {
-			return Setup{}, fmt.Errorf("auth: generate credential id: %w", idErr)
-		}
-		record.ID = id
 	}
 	record.IdentityID = identityID
 	record.Method = method
-	if record.CreatedAt.IsZero() {
-		record.CreatedAt = a.now().UTC()
-	}
-	if err := a.store.SaveCredential(ctx, record); err != nil {
+	if err := a.createCredentialIn(ctx, a.store, record); err != nil {
 		return Setup{}, err
 	}
 	return setup, nil
@@ -336,11 +439,25 @@ func (a *Auth) ConfirmCredential(ctx context.Context, identityID string, method 
 	if err != nil {
 		return err
 	}
-	record, err = credential.Confirm(ctx, identity, record, proof)
+	original := cloneCredentialState(record)
+	originalVersion := record.Version
+	updated, err := credential.Confirm(ctx, identity, record, proof)
 	if err != nil {
 		return err
 	}
-	return a.store.SaveCredential(ctx, record)
+	return a.persistCredential(ctx, credential, updated, original, originalVersion, ErrInvalidCode)
+}
+
+// verificationPolicy resolves the issuance and attempt policy for a strategy.
+func (a *Auth) verificationPolicy(verification Verification) VerificationPolicy {
+	if provider, ok := verification.(VerificationPolicyProvider); ok {
+		policy := provider.VerificationPolicy()
+		if policy.MaxAttempts <= 0 {
+			policy.MaxAttempts = a.maxVerificationAttempts
+		}
+		return policy
+	}
+	return VerificationPolicy{MaxAttempts: a.maxVerificationAttempts, Supersede: true}
 }
 
 // StartVerification generates, stores, and sends a verification challenge. It
@@ -357,7 +474,7 @@ func (a *Auth) StartVerification(ctx context.Context, method Method, purpose Pur
 	if err != nil {
 		return "", err
 	}
-	if err := Allow(ctx, a.limiter, "verification:start:"+string(method)+":"+normalized); err != nil {
+	if err := a.allow(ctx, verificationStartOperation(method, purpose), normalized); err != nil {
 		return "", err
 	}
 	record, delivery, err := verification.Start(ctx, Target{Kind: a.kind, Identifier: normalized}, purpose)
@@ -375,6 +492,7 @@ func (a *Auth) StartVerification(ctx context.Context, method Method, purpose Pur
 	if err != nil {
 		return "", fmt.Errorf("auth: generate challenge key: %w", err)
 	}
+	now := a.now().UTC()
 	record.ID = id
 	record.ChallengeKey = ChallengeKey(key)
 	record.Kind = a.kind
@@ -382,9 +500,13 @@ func (a *Auth) StartVerification(ctx context.Context, method Method, purpose Pur
 	record.Method = method
 	record.Purpose = purpose
 	record.Attempts = 0
-	record.CreatedAt = a.now().UTC()
+	record.CreatedAt = now
 	record.UsedAt = nil
-	if err := a.store.SaveVerification(ctx, record); err != nil {
+	manager, ok := a.store.(VerificationManager)
+	if !ok {
+		return "", ErrUnsupportedCapability
+	}
+	if err := manager.IssueVerification(ctx, record, a.verificationPolicy(verification), now); err != nil {
 		return "", err
 	}
 	if err := delivery(ctx, record.ChallengeKey); err != nil {
@@ -410,15 +532,6 @@ func (a *Auth) CompleteVerification(ctx context.Context, challenge ChallengeKey,
 	if record.Kind != a.kind || record.Used() {
 		return Result{}, ErrInvalidToken
 	}
-	now := a.now().UTC()
-	if record.Expired(now) {
-		_ = a.store.DeleteVerification(ctx, record.ID)
-		return Result{}, ErrInvalidToken
-	}
-	if record.Attempts >= a.maxVerificationAttempts {
-		_ = a.store.DeleteVerification(ctx, record.ID)
-		return Result{}, ErrInvalidCode
-	}
 	verification, ok := a.verifications[record.Method]
 	if !ok {
 		return Result{}, ErrUnsupportedMethod
@@ -426,71 +539,106 @@ func (a *Auth) CompleteVerification(ctx context.Context, challenge ChallengeKey,
 	if !slices.Contains(verification.Purposes(), record.Purpose) {
 		return Result{}, ErrUnsupportedPurpose
 	}
-	if err := Allow(ctx, a.limiter, "verification:complete:"+string(record.Method)+":"+record.Identifier); err != nil {
+	if err := a.allow(ctx, verificationCompleteOperation(record.Method, record.Purpose), record.Identifier); err != nil {
 		return Result{}, err
 	}
-	matched, err := verification.Verify(ctx, record, proof)
+	now := a.now().UTC()
+	manager, ok := a.store.(VerificationManager)
+	if !ok {
+		return Result{}, ErrUnsupportedCapability
+	}
+	current, err := manager.BeginVerificationAttempt(ctx, record.ID, a.verificationPolicy(verification).MaxAttempts, now)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrSessionExpired) {
+			return Result{}, ErrInvalidToken
+		}
+		return Result{}, err
+	}
+	if current.Kind != a.kind || current.Used() || current.Purpose != record.Purpose || current.Method != record.Method {
+		return Result{}, ErrInvalidToken
+	}
+	matched, err := verification.Verify(ctx, current, proof)
 	if err != nil {
 		return Result{}, err
 	}
 	if !matched {
-		if record.Attempts+1 >= a.maxVerificationAttempts {
-			_ = a.store.DeleteVerification(ctx, record.ID)
-		} else if err := a.store.IncrementVerificationAttempts(ctx, record.ID); err != nil && !errors.Is(err, ErrNotFound) {
-			return Result{}, err
-		}
 		return Result{}, ErrInvalidCode
 	}
-	record.UsedAt = &now
-	if err := a.store.SaveVerification(ctx, record); err != nil {
-		return Result{}, err
+	tx, ok := a.store.(Transactor)
+	if !ok {
+		return Result{}, ErrUnsupportedCapability
 	}
 	var identity Identity
-	switch record.Purpose {
-	case PurposeLogin:
-		identity, err = a.getOrCreateVerified(ctx, record.Identifier)
-		if err != nil {
-			return Result{}, err
+	err = tx.WithTx(ctx, func(store Store) error {
+		txManager, ok := store.(VerificationManager)
+		if !ok {
+			return ErrUnsupportedCapability
 		}
-	case PurposeVerifyIdentifier, PurposeResetPassword:
-		identity, err = a.store.GetIdentityByIdentifier(ctx, a.kind, record.Identifier)
-		if errors.Is(err, ErrNotFound) {
-			return Result{}, ErrInvalidToken
+		if err := txManager.ConsumeVerification(ctx, current.ID, now); err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidToken) {
+				return ErrInvalidToken
+			}
+			return err
 		}
-		if err != nil {
-			return Result{}, err
+		switch current.Purpose {
+		case PurposeLogin:
+			var err error
+			identity, err = a.getOrCreateVerified(ctx, store, current.Identifier)
+			return err
+		case PurposeVerifyIdentifier, PurposeResetPassword:
+			var err error
+			identity, err = store.GetIdentityByIdentifier(ctx, a.kind, current.Identifier)
+			if errors.Is(err, ErrNotFound) {
+				return ErrInvalidToken
+			}
+			if err != nil {
+				return err
+			}
+			if !identity.Active() {
+				return ErrIdentitySuspended
+			}
+			if !identity.Verified {
+				if err := store.SetIdentityVerified(ctx, identity.ID, true); err != nil {
+					return err
+				}
+				identity.Verified = true
+			}
+			if current.Purpose == PurposeResetPassword {
+				return store.DeleteSessionsByIdentity(ctx, identity.ID)
+			}
+			return nil
+		default:
+			return ErrUnsupportedPurpose
 		}
-		if !identity.Active() {
-			return Result{}, ErrIdentitySuspended
-		}
-		identity, err = a.markVerified(ctx, identity)
-		if err != nil {
-			return Result{}, err
-		}
-	default:
-		return Result{}, ErrUnsupportedPurpose
+	})
+	if err != nil {
+		return Result{}, err
 	}
 	if !identity.Active() {
 		return Result{}, ErrIdentitySuspended
 	}
-	if record.Purpose == PurposeResetPassword {
-		if err := a.RevokeAllSessions(ctx, identity.ID); err != nil {
-			return Result{}, err
-		}
-	}
 	return Result{
 		Identity: identity,
-		AMR:      AMR{record.Method},
+		AMR:      AMR{current.Method},
 	}, nil
 }
 
 // StepUpSession verifies a credential and adds it to an existing session.
 func (a *Auth) StepUpSession(ctx context.Context, bearer string, method Method, proof string) (Session, error) {
-	identity, session, err := a.VerifySession(ctx, bearer)
+	return a.stepUpSession(ctx, bearer, "", false, method, proof)
+}
+
+// StepUpSessionForAudience is the audience-aware form of StepUpSession.
+func (a *Auth) StepUpSessionForAudience(ctx context.Context, bearer string, expected Audience, method Method, proof string) (Session, error) {
+	return a.stepUpSession(ctx, bearer, expected, true, method, proof)
+}
+
+func (a *Auth) stepUpSession(ctx context.Context, bearer string, expected Audience, audienceAware bool, method Method, proof string) (Session, error) {
+	identity, session, err := a.verifySession(ctx, bearer, expected, audienceAware)
 	if err != nil {
 		return Session{}, err
 	}
-	if err := Allow(ctx, a.limiter, "stepup:"+string(method)+":"+identity.ID); err != nil {
+	if err := a.allow(ctx, OperationStepUp, identity.ID); err != nil {
 		return Session{}, err
 	}
 	credential, ok := a.credentials[method]
@@ -511,6 +659,38 @@ func (a *Auth) StepUpSession(ctx context.Context, bearer string, method Method, 
 	if len(merged) == len(session.AMR) {
 		return session, nil
 	}
+	if managed, ok := a.store.(ManagedSessionStore); ok {
+		tokenHash := HashToken(bearer)
+		for i := 0; i < 4; i++ {
+			current, err := a.store.GetSessionByTokenHash(ctx, tokenHash)
+			if errors.Is(err, ErrNotFound) {
+				return Session{}, ErrSessionNotFound
+			}
+			if err != nil {
+				return Session{}, err
+			}
+			merged = current.AMR.Merge(method)
+			if len(merged) == len(current.AMR) {
+				return current, nil
+			}
+			current.AMR = merged
+			updated, err := managed.UpdateSession(ctx, current, current.Version)
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
+			if errors.Is(err, ErrNotFound) {
+				return Session{}, ErrSessionNotFound
+			}
+			if err != nil {
+				return Session{}, err
+			}
+			return updated, nil
+		}
+		return Session{}, ErrConflict
+	}
+	if a.audienceRequired || a.idleTimeout > 0 {
+		return Session{}, ErrUnsupportedCapability
+	}
 	if err := a.store.UpdateSessionAMR(ctx, session.ID, merged); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return Session{}, ErrSessionNotFound
@@ -519,81 +699,4 @@ func (a *Auth) StepUpSession(ctx context.Context, bearer string, method Method, 
 	}
 	session.AMR = merged
 	return session, nil
-}
-
-// IssueSession creates a session for an identity obtained from this package.
-func (a *Auth) IssueSession(ctx context.Context, identity Identity, amr AMR, ttl time.Duration) (string, Session, error) {
-	if identity.ID == "" {
-		return "", Session{}, ErrNotFound
-	}
-	if !identity.Active() {
-		return "", Session{}, ErrIdentitySuspended
-	}
-	if ttl <= 0 {
-		ttl = a.sessionTTL
-	}
-	bearer, err := NewToken()
-	if err != nil {
-		return "", Session{}, fmt.Errorf("auth: generate session token: %w", err)
-	}
-	id, err := newID("ses_")
-	if err != nil {
-		return "", Session{}, fmt.Errorf("auth: generate session id: %w", err)
-	}
-	now := a.now().UTC()
-	session := Session{
-		ID:         id,
-		IdentityID: identity.ID,
-		AMR:        amr.Merge(),
-		CreatedAt:  now,
-		ExpiresAt:  now.Add(ttl),
-	}
-	if err := a.store.CreateSession(ctx, session, HashToken(bearer)); err != nil {
-		return "", Session{}, err
-	}
-	return bearer, session, nil
-}
-
-func (a *Auth) VerifySession(ctx context.Context, bearer string) (Identity, Session, error) {
-	if bearer == "" {
-		return Identity{}, Session{}, ErrSessionNotFound
-	}
-	tokenHash := HashToken(bearer)
-	session, err := a.store.GetSessionByTokenHash(ctx, tokenHash)
-	if errors.Is(err, ErrNotFound) {
-		return Identity{}, Session{}, ErrSessionNotFound
-	}
-	if err != nil {
-		return Identity{}, Session{}, err
-	}
-	now := a.now().UTC()
-	if session.Expired(now) {
-		_ = a.store.DeleteSessionByTokenHash(ctx, tokenHash)
-		return Identity{}, Session{}, ErrSessionExpired
-	}
-	identity, err := a.store.GetIdentityByID(ctx, session.IdentityID)
-	if errors.Is(err, ErrNotFound) {
-		return Identity{}, Session{}, ErrSessionNotFound
-	}
-	if err != nil {
-		return Identity{}, Session{}, err
-	}
-	if !identity.Active() {
-		return Identity{}, Session{}, ErrIdentitySuspended
-	}
-	return identity, session, nil
-}
-
-func (a *Auth) RevokeSession(ctx context.Context, bearer string) error {
-	if bearer == "" {
-		return nil
-	}
-	return a.store.DeleteSessionByTokenHash(ctx, HashToken(bearer))
-}
-
-func (a *Auth) RevokeAllSessions(ctx context.Context, identityID string) error {
-	if identityID == "" {
-		return ErrNotFound
-	}
-	return a.store.DeleteSessionsByIdentity(ctx, identityID)
 }
